@@ -27,7 +27,12 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "hlw8032.h"
+#include "ili9341.h"
+#include "xpt2046.h"
+#include "ui.h"
+
 #include <stdio.h>      /* snprintf, for the debug line on USART6 */
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -47,6 +52,10 @@
 #define HLW_IDX_SUM_FIRST  2u                     /* checksum covers bytes 2 ...        */
 #define HLW_IDX_SUM_LAST   22u                    /* ... to 22                          */
 #define HLW_IDX_CHECKSUM   23u                    /* CheckSum REG                       */
+
+/*  FOTA Defines  */
+#define APP_START_ADDR   0x08008000U
+#define FOTA_MAGIC_FLAG  0xDEADBEEFU
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -61,8 +70,8 @@
  *  Schematic default is 1.88 (V_COEF) and 1.0 (I_COEF)
  */
 static const HLW8032_Config_t hlw_cfg = {
-  .voltage_coef = 1.92f,
-  .current_coef = 0.35
+  .voltage_coef = 1.9f,
+  .current_coef = 0.34f
 };
 static HLW8032_Data_t hlw_data;                   /* latest measurements (read this)    */
 
@@ -85,6 +94,12 @@ static uint32_t hlw_bytes_rx;                     /* total bytes received from t
 static volatile uint32_t hlw_uart_errors;         /* number of UART error callbacks     */
 static volatile uint32_t hlw_last_error_code;     /* PE=0x01 NE=0x02 FE=0x04 ORE=0x08 DMA=0x10 */
 
+static uint8_t fota_rx_byte;
+static char    fota_rx_buf[32];
+static uint8_t fota_rx_idx = 0;
+static volatile uint8_t fota_trigger_pending = 0;
+static volatile uint8_t fota_locked = 0;
+static volatile uint8_t telemetry_req_pending = 0;
 
 /* USER CODE END PV */
 
@@ -106,7 +121,10 @@ void LED_BUILTIN_Init() {
   HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
 }
 
-/* ---- Step 1: where is the DMA right now? -------------------------------- */
+/**@brief
+ *  There are 5 steps of parsing/inserting data from HLW8032 into sliding window
+ *  Step 1: where is the DMA right now?
+ */
 
 /**@brief
  *  Index in hlw_ring where the DMA will write its NEXT byte.
@@ -122,10 +140,8 @@ static uint16_t hlw_dma_write_index(void)
   return (uint16_t)(HLW_RX_SIZE - remaining);
 }
 
-
-/* ---- Step 2: window helpers --------------------------------------------- */
-
 /**@brief
+ *  ---- Step 2: window helpers ---------------------------------------------
  *  Add one byte to the window. If the window is full, the oldest byte is dropped (slide).
  */
 static void hlw_window_push(uint8_t byte)
@@ -156,11 +172,9 @@ static bool hlw_window_is_frame(void)
   return (sum == hlw_window[HLW_IDX_CHECKSUM]);
 }
 
-
-/* ---- Step 3: one byte in, maybe one frame out --------------------------- */
 /**@brief
  * Feed ONE received byte into the frame finder.            [important]
- *
+ * Step 3: one byte in, maybe one frame out ---------------------------
  * Idea: after every byte, ask "do the last 24 bytes form a frame?"
  *   - yes -> parse it and EMPTY the window. The next frame then starts exactly at the
  *            next byte, so we stay aligned without doing anything else.
@@ -200,10 +214,10 @@ static bool hlw_feed_byte(uint8_t byte)
 }
 
 
-/* ---- Step 4: drain the ring buffer -------------------------------------- */
+
 /**@brief
  * Read every byte the DMA has added to the ring since the last call.   [important]
- *
+ * Step 4: drain the ring buffer -
  * Two indices walk around the ring:
  *     hlw_read_idx   - where we stopped reading last time (ours)
  *     write index    - where the DMA will write next (hardware)
@@ -236,11 +250,9 @@ static bool hlw_process_new_bytes(void)
   return new_frame;
 }
 
-
-/* ---- Step 5: error recovery --------------------------------------------- */
 /**@brief
  * Restart the DMA after a UART error.
- *
+ * Step 5: error recovery
  * On STM32F4 HAL, a parity / framing / noise / overrun error during DMA reception makes HAL
  * STOP the DMA and call HAL_UART_ErrorCallback(). Without a restart we would never receive
  * another byte, so we re-arm it here.
@@ -315,13 +327,14 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     hlw_last_error_code = HAL_UART_GetError(huart);
     hlw_uart_error = true;
   }
+  else if (huart->Instance == USART6) {
+    __HAL_UART_CLEAR_OREFLAG(huart);
+    __HAL_UART_CLEAR_FEFLAG(huart);
+    __HAL_UART_CLEAR_NEFLAG(huart);
+    HAL_UART_AbortReceive_IT(&huart6);
+    HAL_UART_Receive_IT(&huart6, &fota_rx_byte, 1);
+  }
 }
-
-
-
-
-
-
 
 
 /* HLW8032 DEBUG BEGIN ------------------------------------------------------ */
@@ -436,7 +449,121 @@ static void hlw_debug_print(const HLW8032_Data_t *m)
     hlw_dbg_last_ms = now;
   }
 }
+
+static void hlw_send_telemetry_if_requested(const HLW8032_Data_t *m)
+{
+  if (fota_locked || !telemetry_req_pending) {
+    return;
+  }
+  if (DBG_UART.gState != HAL_UART_STATE_READY) {
+    return;
+  }
+
+  uint32_t v  = hlw_scaled(m->voltage,        100u);
+  uint32_t i  = hlw_scaled(m->current,       1000u);
+  uint32_t p  = hlw_scaled(m->power_active,   100u);
+  uint32_t s  = hlw_scaled(m->power_apparent, 100u);
+  uint32_t pf = hlw_scaled(m->power_factor,   100u);
+  const char *relay_str = (HAL_GPIO_ReadPin(SSR_CTRL_GPIO_Port, SSR_CTRL_Pin) == GPIO_PIN_SET) ? "ON" : "OFF";
+
+  int len = snprintf(hlw_dbg_line, sizeof(hlw_dbg_line),
+                     "V=%lu.%02luV I=%lu.%03luA P=%lu.%02luW S=%lu.%02luVA PF=%lu.%02lu RELAY=%s\r\n",
+                     (unsigned long)(v / 100u),  (unsigned long)(v % 100u),
+                     (unsigned long)(i / 1000u), (unsigned long)(i % 1000u),
+                     (unsigned long)(p / 100u),  (unsigned long)(p % 100u),
+                     (unsigned long)(s / 100u),  (unsigned long)(s % 100u),
+                     (unsigned long)(pf / 100u), (unsigned long)(pf % 100u),
+                     relay_str);
+  if (len <= 0) {
+    return;
+  }
+  if ((size_t)len >= sizeof(hlw_dbg_line)) {
+    len = (int)sizeof(hlw_dbg_line) - 1;
+  }
+
+  if (HAL_UART_Transmit_IT(&DBG_UART, (uint8_t *)hlw_dbg_line, (uint16_t)len) == HAL_OK) {
+    telemetry_req_pending = 0u;
+  }
+}
+
 /* HLW8032 DEBUG END -------------------------------------------------------- */
+
+/* FOTA FUNCTIONS ----------------------------------------------------------- */
+static void app_set_ssr_control(bool enable)
+{
+  HAL_GPIO_WritePin(SSR_CTRL_GPIO_Port, SSR_CTRL_Pin, enable ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(LED_BUILTIN_GPIO_Port, LED_BUILTIN_Pin, enable ? GPIO_PIN_RESET : GPIO_PIN_SET);
+}
+static void Trigger_FOTA_Update(void)
+{
+  fota_locked = 1u;
+  fota_trigger_pending = 0u;
+  telemetry_req_pending = 0u;
+
+  /* Ngắt tải 2kW an toàn và dừng mọi truyền/nhận UART6 đang chạy */
+  HAL_GPIO_WritePin(SSR_CTRL_GPIO_Port, SSR_CTRL_Pin, GPIO_PIN_RESET);
+  HAL_UART_Abort(&huart6);
+
+  /* Chớp nhanh PC13 3 lần xác nhận đã khóa vào chế độ Flash Mode */
+  for (uint8_t i = 0; i < 6; i++) {
+    HAL_GPIO_TogglePin(LED_BUILTIN_GPIO_Port, LED_BUILTIN_Pin);
+    HAL_Delay(60);
+  }
+
+  __HAL_RCC_PWR_CLK_ENABLE();
+  HAL_PWR_EnableBkUpAccess();
+
+  RTC->BKP4R = FOTA_MAGIC_FLAG;
+  NVIC_SystemReset();
+}
+
+static void Button_SW_MAIN_Task(void)
+{
+  static uint8_t  initialized = 0;
+  static uint8_t  last_state = GPIO_PIN_SET;
+  static uint32_t press_start_ms = 0;
+  static uint8_t  is_pressing = 0;
+
+  uint8_t  cur_state = HAL_GPIO_ReadPin(SW_MAIN_GPIO_Port, SW_MAIN_Pin);
+  uint32_t now = HAL_GetTick();
+
+  if (fota_locked) return;
+
+  if (!initialized) {
+    last_state = cur_state;
+    initialized = 1;
+    return;
+  }
+
+  if (last_state == GPIO_PIN_SET && cur_state == GPIO_PIN_RESET) {
+    press_start_ms = now;
+    is_pressing = 1;
+  }
+
+  /* Nhấn giữ đủ 3 giây -> Vào Bootloader FOTA */
+  if (is_pressing && cur_state == GPIO_PIN_RESET) {
+    if ((now - press_start_ms) >= 3000u) {
+      is_pressing = 0;
+      Trigger_FOTA_Update();
+    }
+  }
+
+  /* Nhấn nhả nhanh < 3 giây -> Đảo trạng thái SSR_CTRL (PA2) và LED PC13 */
+  if (last_state == GPIO_PIN_RESET && cur_state == GPIO_PIN_SET) {
+    if (is_pressing) {
+      uint32_t held_ms = now - press_start_ms;
+      if (held_ms >= 50u && held_ms < 3000u) {
+        HAL_GPIO_TogglePin(SSR_CTRL_GPIO_Port, SSR_CTRL_Pin);
+        HAL_GPIO_TogglePin(LED_BUILTIN_GPIO_Port, LED_BUILTIN_Pin);
+      }
+      is_pressing = 0;
+    }
+  }
+
+  last_state = cur_state;
+}
+
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -452,7 +579,7 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+  SCB->VTOR = APP_START_ADDR;
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -485,13 +612,31 @@ int main(void)
   **/
   LED_BUILTIN_Init();
 
-  /* Start receiving HLW8032 frames (UART + circular DMA) */
+  /**@brief
+   *  ILI9341/XPT TOUCH INIT
+   *
+   */
+  ILI9341_Init();
+  XPT2046_Init();
+  // HW HOOKS and UI INTI
+  ui_hooks_t ui_hooks = {
+    .set_output = app_set_ssr_control
+  };
+  UI_Init(&ui_hooks);
+
+  /**@brief
+   *  HLW8032 INIT and DEBUG USART6 INCLUDED
+   *  THERE SHOULD BE HELLO DISPLAY ON UART6 COM
+  **/
   if (hlw_start() != HAL_OK) {
     Error_Handler();
   }
 
-  /* Test line on USART6: proves the debug path works before any HLW8032 data arrives */
+  __HAL_UART_CLEAR_OREFLAG(&huart6);
+  __HAL_UART_CLEAR_FEFLAG(&huart6);
+  HAL_UART_Receive_IT(&huart6, &fota_rx_byte, 1);
   hlw_debug_hello();
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -505,12 +650,34 @@ int main(void)
     if (hlw_poll()) {
       /* A new valid frame was decoded: hlw_data holds the latest measurements.
          Later: update the display, relay logic, ... */
+      ui_meas_t meas = {
+        .voltage  = hlw_data.voltage,
+        .current  = hlw_data.current,
+        .power    = hlw_data.power_active,
+        .apparent = hlw_data.power_apparent,
+        .pf       = hlw_data.power_factor,
+        .link_ok  = hlw_data.is_valid
+      };
+      UI_SetMeasurements(&meas);
     }
 
+    bool ssr_hw_on = (HAL_GPIO_ReadPin(SSR_CTRL_GPIO_Port, SSR_CTRL_Pin) == GPIO_PIN_SET);
+    if (UI_IsOutputOn() != ssr_hw_on) {
+      UI_SetOutput(ssr_hw_on);
+    }
+
+    UI_Task();
     /* 2) debug heartbeat: prints every HLW_DBG_PERIOD_MS even if no frame has arrived,
           so a silent HLW8032 is visible as rx=0 / ok=0 instead of a silent terminal */
-    hlw_debug_print(&hlw_data);
+    Button_SW_MAIN_Task();
+    if (fota_trigger_pending) {
+      fota_trigger_pending = 0u;
+      Trigger_FOTA_Update();
+    }
+
+    hlw_send_telemetry_if_requested(&hlw_data);
   }
+
   /* USER CODE END 3 */
 }
 
@@ -561,7 +728,38 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
-
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART6) {
+    if (!fota_locked) {
+      if (fota_rx_byte == '\n' || fota_rx_idx >= (sizeof(fota_rx_buf) - 1u)) {
+        fota_rx_buf[fota_rx_idx] = '\0';
+        if (strstr(fota_rx_buf, "OTA_READY") != NULL) {
+          fota_locked = 1u;
+          fota_trigger_pending = 1u;
+        } else if (strstr(fota_rx_buf, "GET_DATA") != NULL) {
+          telemetry_req_pending = 1u;
+        } else if (strstr(fota_rx_buf, "RELAY_ON") != NULL) {
+          HAL_GPIO_WritePin(SSR_CTRL_GPIO_Port, SSR_CTRL_Pin, GPIO_PIN_SET);
+          HAL_GPIO_WritePin(LED_BUILTIN_GPIO_Port, LED_BUILTIN_Pin, GPIO_PIN_RESET);
+          telemetry_req_pending = 1u;
+        } else if (strstr(fota_rx_buf, "RELAY_OFF") != NULL) {
+          HAL_GPIO_WritePin(SSR_CTRL_GPIO_Port, SSR_CTRL_Pin, GPIO_PIN_RESET);
+          HAL_GPIO_WritePin(LED_BUILTIN_GPIO_Port, LED_BUILTIN_Pin, GPIO_PIN_SET);
+          telemetry_req_pending = 1u;
+        } else if (strstr(fota_rx_buf, "RELAY_TOGGLE") != NULL) {
+          HAL_GPIO_TogglePin(SSR_CTRL_GPIO_Port, SSR_CTRL_Pin);
+          HAL_GPIO_TogglePin(LED_BUILTIN_GPIO_Port, LED_BUILTIN_Pin);
+          telemetry_req_pending = 1u;
+        }
+        fota_rx_idx = 0u;
+      } else if (fota_rx_byte != '\r') {
+        fota_rx_buf[fota_rx_idx++] = (char)fota_rx_byte;
+      }
+    }
+    HAL_UART_Receive_IT(&huart6, &fota_rx_byte, 1);
+  }
+}
 /* USER CODE END 4 */
 
 /**

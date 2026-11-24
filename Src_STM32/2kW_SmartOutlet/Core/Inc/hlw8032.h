@@ -12,6 +12,8 @@
 #include <stddef.h>
 
 #define HLW8032_FRAME_LENGTH 24
+#define HLW8032_CURRENT_CUTOFF   0.015f  /* Dưới 15mA (0.015A) coi như không tải (0A) */
+#define HLW8032_POWER_CUTOFF     0.100f  /* Dưới 0.1W coi như 0W */
 
 /* Frame layout (datasheet REV 1.5, 24 bytes, UART 4800 8E1, LSB first):
  *  [0]      State REG

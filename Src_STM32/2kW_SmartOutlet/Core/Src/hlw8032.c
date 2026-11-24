@@ -86,7 +86,11 @@ HLW8032_Status_t HLW8032_Parse_Data(const uint8_t *in_data, size_t len, HLW8032_
         uint32_t current_value_raw = (uint32_t)((uint32_t)in_data[11] << 16 | (uint32_t)in_data[12] << 8 | in_data[13]);
 
         if (i_ready && (current_value_raw != 0)) {
-            out_data->current = (float)(((float)current_param_raw / (float)current_value_raw) * config->current_coef);
+            float calc_i = (float)(((float)current_param_raw / (float)current_value_raw) * config->current_coef);
+            if (calc_i < HLW8032_CURRENT_CUTOFF) {
+                calc_i = 0.0f;
+            }
+            out_data->current = calc_i;
             out_data->current_updated = true;
         }
     }

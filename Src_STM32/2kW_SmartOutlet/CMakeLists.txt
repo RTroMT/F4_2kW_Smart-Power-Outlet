@@ -42,7 +42,9 @@ add_executable(${CMAKE_PROJECT_NAME}
         Core/Inc/flash_store.h
         Core/Inc/ui.h
         Core/Src/ui.c
-        Core/Src/flash_store.c)
+        Core/Src/flash_store.c
+        Core/Src/fonts.c
+)
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
@@ -75,4 +77,36 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
 
     # Add user defined libraries
+)
+
+# ============================================================
+# Generate HEX and BIN firmware files
+# ============================================================
+
+find_program(CMAKE_OBJCOPY arm-none-eabi-objcopy REQUIRED)
+
+set(HEX_FILE
+        ${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.hex
+)
+
+set(BIN_FILE
+        ${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.bin
+)
+
+add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
+
+        # Generate Intel HEX
+        COMMAND ${CMAKE_OBJCOPY}
+        -O ihex
+        $<TARGET_FILE:${CMAKE_PROJECT_NAME}>
+        ${HEX_FILE}
+
+        # Generate Binary
+        COMMAND ${CMAKE_OBJCOPY}
+        -O binary
+        $<TARGET_FILE:${CMAKE_PROJECT_NAME}>
+        ${BIN_FILE}
+
+        COMMENT "Generating firmware HEX and BIN files..."
+        VERBATIM
 )

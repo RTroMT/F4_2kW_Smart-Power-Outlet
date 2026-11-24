@@ -1204,3 +1204,8 @@ void UI_Task(void)
         update_dynamic();
     }
 }
+
+void UI_SetOutput(bool on)
+{
+    set_output(on);
+}

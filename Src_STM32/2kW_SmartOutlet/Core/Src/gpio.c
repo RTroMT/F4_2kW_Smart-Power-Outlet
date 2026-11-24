@@ -70,7 +70,7 @@ void MX_GPIO_Init(void)
   /*Configure GPIO pin : SW_MAIN_Pin */
   GPIO_InitStruct.Pin = SW_MAIN_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(SW_MAIN_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pin : SSR_CTRL_Pin */

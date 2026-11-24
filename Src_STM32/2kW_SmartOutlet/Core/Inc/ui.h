@@ -58,6 +58,8 @@ void UI_SetMeasurements(const ui_meas_t *meas);
 /** Call on every pass of the main loop: touch, gestures, timer, redraw of what changed. */
 void UI_Task(void);
 
+void UI_SetOutput(bool on);
+
 bool      UI_IsOutputOn(void);
 ui_page_t UI_GetPage(void);
 
