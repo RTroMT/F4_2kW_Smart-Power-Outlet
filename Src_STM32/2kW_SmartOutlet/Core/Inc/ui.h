@@ -35,10 +35,11 @@ typedef enum {
 typedef struct {
     float voltage;
     float current;
-    float power;           /* active power */
-    float apparent;        /* apparent power */
+    float power;
+    float apparent;
     float pf;
-    bool  link_ok;         /* false -> the HLW8032 is silent: values are shown as dashes */
+    float energy_kwh;
+    bool  link_ok;
 } ui_meas_t;
 
 /** Hardware access that the UI needs from the application. */
@@ -59,6 +60,12 @@ void UI_SetMeasurements(const ui_meas_t *meas);
 void UI_Task(void);
 
 void UI_SetOutput(bool on);
+
+/** Lấy số kWh đã lưu trong Flash sau khi gọi UI_Init() để nạp lại biến tích lũy ở main.c */
+float UI_GetSavedEnergy(void);
+
+/** Lưu ngay số kWh hiện tại xuống Flash (gọi khi tắt tải hoặc có tín hiệu sắp mất điện) */
+void UI_SaveEnergyNow(void);
 
 bool      UI_IsOutputOn(void);
 ui_page_t UI_GetPage(void);
