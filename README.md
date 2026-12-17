@@ -1,4 +1,4 @@
-# F4 2 kW Smart Power Outlet
+# STM32F4 2 kW Smart Power Outlet
 
 A 2 kW mains-power outlet with local touch control, live electrical measurements, Wi-Fi control, and STM32 firmware-over-the-air (FOTA) updates.
 
